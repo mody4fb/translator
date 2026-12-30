@@ -1,0 +1,32 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - name: Test and build
+        run: gradle --no-daemon testReleaseUnitTest lintVitalRelease assembleRelease
+      - name: Publish the APK as a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk translator.apk
+          gh release create "v1.0.${{ github.run_number }}" translator.apk \
+            --target "$GITHUB_SHA" --title "v1.0.${{ github.run_number }}" --notes "$(git log -1 --pretty=%s)"
