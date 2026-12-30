@@ -3,14 +3,20 @@ package com.mody.translator
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -23,6 +29,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -36,6 +43,10 @@ class MainActivity : Activity() {
     private lateinit var translationView: TextView
     private lateinit var statusView: TextView
     private lateinit var mic: MicButton
+    private lateinit var root: LinearLayout
+    private lateinit var moon: ImageView
+    private lateinit var keyView: TextView
+    private lateinit var updateView: TextView
 
     private lateinit var recorder: Recorder
     private lateinit var audioManager: AudioManager
@@ -47,9 +58,22 @@ class MainActivity : Activity() {
     private var job = 0 // Raised to drop the answer of a cancelled request.
     private var reply: Reply? = null
     private var failedAudio: ByteArray? = null
+    private var updating = false
 
     private val prefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
     private val key get() = prefs.getString("gemini_key", "").orEmpty()
+
+    /** Follows the phone's setting until the moon is pressed for the first time. */
+    private var dark: Boolean
+        get() {
+            val night = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+            return prefs.getBoolean("dark", night == Configuration.UI_MODE_NIGHT_YES)
+        }
+        set(value) = prefs.edit().putBoolean("dark", value).apply()
+
+    private val installResult = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = onInstallResult(intent)
+    }
 
     private val meter = object : Runnable {
         override fun run() {
@@ -73,6 +97,14 @@ class MainActivity : Activity() {
             .setAudioAttributes(speech)
             .build()
         buildScreen()
+        applyColors()
+        val filter = IntentFilter(Updater.ACTION_RESULT)
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(installResult, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(installResult, filter)
+        }
         tts = TextToSpeech(this) { status ->
             ttsReady = status == TextToSpeech.SUCCESS
             if (ttsReady) tts.setAudioAttributes(speech)
@@ -104,6 +136,7 @@ class MainActivity : Activity() {
         job++
         recorder.cancel()
         tts.shutdown()
+        unregisterReceiver(installResult)
         super.onDestroy()
     }
 
@@ -218,7 +251,7 @@ class MainActivity : Activity() {
             startRecording()
         } else if (!shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
             // Android will not ask again, so the app's settings page is the only way left.
-            AlertDialog.Builder(this)
+            dialog()
                 .setMessage("البرنامج محتاج إذن المايك عشان يسمعك.")
                 .setPositiveButton("افتح الإعدادات") { _, _ ->
                     startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
@@ -231,7 +264,8 @@ class MainActivity : Activity() {
     }
 
     private fun askForKey() {
-        val input = EditText(this).apply {
+        val builder = dialog()
+        val input = EditText(builder.context).apply {
             hint = "مفتاح Gemini"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             textDirection = View.TEXT_DIRECTION_LTR
@@ -241,7 +275,7 @@ class MainActivity : Activity() {
             setPadding(dp(24), dp(8), dp(24), 0)
             addView(input, LinearLayout.LayoutParams(MATCH, WRAP))
         }
-        AlertDialog.Builder(this)
+        builder
             .setTitle("مفتاح Gemini المجاني")
             .setMessage("بيتحفظ على الجهاز ده بس.")
             .setView(holder)
@@ -256,17 +290,94 @@ class MainActivity : Activity() {
             .show()
     }
 
+    // ---- Update ----
+
+    private fun update() {
+        if (updating || mic.mode != Mode.READY) return
+        if (!packageManager.canRequestPackageInstalls()) {
+            ready("اسمح للبرنامج يثبّت التحديثات، وارجع دوس تحديث")
+            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.fromParts("package", packageName, null)))
+            return
+        }
+        updating = true
+        updateView.text = "بدوّر على تحديث…"
+        val current = packageManager.getPackageInfo(packageName, 0).longVersionCodeCompat()
+        thread {
+            val message = try {
+                val release = Updater.latest()
+                when {
+                    release == null -> "مش قادر أوصل لنسخ البرنامج على GitHub"
+                    release.version <= current -> "معاك آخر إصدار"
+                    else -> {
+                        main.post { updateView.text = "بحمّل الإصدار 1.0.${release.version}…" }
+                        Updater.install(this, release)
+                        null // The system reports the rest to onInstallResult.
+                    }
+                }
+            } catch (e: Exception) {
+                "التحديث مانفعش، اتأكد من النت وجرب تاني"
+            }
+            if (message != null) main.post { updateFinished(message) }
+        }
+    }
+
+    private fun onInstallResult(intent: Intent) {
+        when (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                @Suppress("DEPRECATION")
+                val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                if (confirm != null) startActivity(confirm)
+            }
+            PackageInstaller.STATUS_SUCCESS -> updateFinished("اتحدّث")
+            PackageInstaller.STATUS_FAILURE_ABORTED -> updateFinished("لغيت التحديث")
+            else -> updateFinished("التحديث ماتثبتش")
+        }
+    }
+
+    private fun updateFinished(message: String) {
+        updating = false
+        updateView.text = "تحديث"
+        if (mic.mode == Mode.READY) ready(message)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun android.content.pm.PackageInfo.longVersionCodeCompat() =
+        if (Build.VERSION.SDK_INT >= 28) longVersionCode else versionCode.toLong()
+
     // ---- Screen ----
 
+    private fun applyColors() {
+        val night = dark
+        val background = Color.parseColor(if (night) "#12201E" else "#F3F7F5")
+        val strong = Color.parseColor(if (night) "#F6F1E4" else "#12201E")
+        val soft = Color.parseColor(if (night) "#9DB5AF" else "#4F6761")
+        root.setBackgroundColor(background)
+        window.statusBarColor = background
+        window.navigationBarColor = background
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility =
+            if (night) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        translationView.setTextColor(strong)
+        listOf(heardView, statusView, keyView, updateView).forEach { it.setTextColor(soft) }
+        moon.setImageResource(if (night) R.drawable.ic_moon else R.drawable.ic_moon_outline)
+        moon.setColorFilter(if (night) Color.parseColor("#F2B84B") else soft)
+        moon.contentDescription = if (night) "الوضع الفاتح" else "الوضع الداكن"
+    }
+
+    private fun dialog() = AlertDialog.Builder(
+        this,
+        if (dark) android.R.style.Theme_Material_Dialog_Alert else android.R.style.Theme_Material_Light_Dialog_Alert
+    )
+
     private fun buildScreen() {
-        heardView = text(18f, "#9DB5AF")
-        translationView = text(32f, "#F6F1E4").apply {
+        heardView = text(18f)
+        translationView = text(32f).apply {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setPadding(0, dp(12), 0, 0)
             // Tap the translation to hear it again.
             setOnClickListener { if (mic.mode == Mode.READY) speak() }
         }
-        statusView = text(16f, "#9DB5AF").apply {
+        statusView = text(16f).apply {
             minHeight = dp(56)
             setOnClickListener { failedAudio?.let { if (mic.mode == Mode.READY) translate(it) } }
         }
@@ -282,25 +393,39 @@ class MainActivity : Activity() {
             isFillViewport = true
             addView(words)
         }
-        val settings = text(14f, "#9DB5AF").apply {
-            text = "المفتاح"
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            setOnClickListener { if (mic.mode == Mode.READY) askForKey() }
+        keyView = corner("المفتاح") { if (mic.mode == Mode.READY) askForKey() }
+        updateView = corner("تحديث") { update() }
+        moon = ImageView(this).apply {
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setOnClickListener { dark = !dark; applyColors() }
         }
-        val root = LinearLayout(this).apply {
+        val top = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(moon, LinearLayout.LayoutParams(dp(48), dp(48)))
+            addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
+            addView(keyView, LinearLayout.LayoutParams(WRAP, WRAP))
+        }
+        root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(8), dp(24), dp(16))
-            addView(settings, LinearLayout.LayoutParams(WRAP, WRAP).apply { gravity = Gravity.END })
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            addView(top, LinearLayout.LayoutParams(MATCH, WRAP))
             addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
             addView(mic, LinearLayout.LayoutParams(MATCH, 0, 1f))
             addView(statusView, LinearLayout.LayoutParams(MATCH, WRAP))
+            addView(updateView, LinearLayout.LayoutParams(WRAP, WRAP))
         }
         setContentView(root)
     }
 
-    private fun text(size: Float, color: String) = TextView(this).apply {
+    private fun corner(label: String, action: () -> Unit) = text(14f).apply {
+        text = label
+        setPadding(dp(12), dp(14), dp(12), dp(14))
+        setOnClickListener { action() }
+    }
+
+    private fun text(size: Float) = TextView(this).apply {
         setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
-        setTextColor(Color.parseColor(color))
         gravity = Gravity.CENTER
         textDirection = View.TEXT_DIRECTION_FIRST_STRONG
     }
