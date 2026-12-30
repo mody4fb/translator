@@ -11,7 +11,7 @@ android {
         applicationId = "com.mody.translator"
         minSdk = 26
         targetSdk = 34
-        val build = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+        val build = System.getenv("BUILD_NUMBER")?.toIntOrNull() ?: 1
         versionCode = build
         versionName = "1.0.$build"
     }

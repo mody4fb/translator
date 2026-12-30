@@ -45,6 +45,7 @@ class MainActivity : Activity() {
     private lateinit var mic: MicButton
     private lateinit var root: LinearLayout
     private lateinit var moon: ImageView
+    private lateinit var replay: ImageView
     private lateinit var keyView: TextView
     private lateinit var updateView: TextView
 
@@ -192,6 +193,7 @@ class MainActivity : Activity() {
                         reply = r
                         heardView.text = r.heard
                         translationView.text = r.translation
+                        replay.visibility = View.VISIBLE
                         speak()
                     }
                 }.onFailure { showFailure(it, audio) }
@@ -213,6 +215,11 @@ class MainActivity : Activity() {
         }
         ready("$message\nدوس هنا للمحاولة تاني")
         failedAudio = audio
+    }
+
+    /** Also works in the middle of a sentence: it starts again from the beginning. */
+    private fun speakAgain() {
+        if (mic.mode == Mode.READY || mic.mode == Mode.SPEAKING) speak()
     }
 
     private fun speak() {
@@ -361,6 +368,7 @@ class MainActivity : Activity() {
         listOf(heardView, statusView, keyView, updateView).forEach { it.setTextColor(soft) }
         moon.setImageResource(if (night) R.drawable.ic_moon else R.drawable.ic_moon_outline)
         moon.setColorFilter(if (night) Color.parseColor("#F2B84B") else soft)
+        replay.setColorFilter(soft)
         moon.contentDescription = if (night) "الوضع الفاتح" else "الوضع الداكن"
     }
 
@@ -374,8 +382,7 @@ class MainActivity : Activity() {
         translationView = text(32f).apply {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setPadding(0, dp(12), 0, 0)
-            // Tap the translation to hear it again.
-            setOnClickListener { if (mic.mode == Mode.READY) speak() }
+            setOnClickListener { speakAgain() }
         }
         statusView = text(16f).apply {
             minHeight = dp(56)
@@ -383,11 +390,20 @@ class MainActivity : Activity() {
         }
         mic = MicButton(this).apply { setOnClickListener { onMicPressed() } }
 
+        replay = ImageView(this).apply {
+            setImageResource(R.drawable.ic_replay)
+            contentDescription = "إعادة النطق"
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            visibility = View.GONE
+            setOnClickListener { speakAgain() }
+        }
+
         val words = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             addView(heardView, LinearLayout.LayoutParams(MATCH, WRAP))
             addView(translationView, LinearLayout.LayoutParams(MATCH, WRAP))
+            addView(replay, LinearLayout.LayoutParams(dp(60), dp(60)).apply { topMargin = dp(8) })
         }
         val scroll = ScrollView(this).apply {
             isFillViewport = true
